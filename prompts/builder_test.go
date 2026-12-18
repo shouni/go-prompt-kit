@@ -7,7 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestTemplateBuilder_Build(t *testing.T) {
+func TestBuilder_Build(t *testing.T) {
 	testTemplates := map[string]string{
 		"test_mode": "Review this diff:\n{{.DiffContent}}",
 	}
