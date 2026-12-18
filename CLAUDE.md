@@ -16,7 +16,7 @@ The two halves share no code and are used independently.
 ```bash
 go build ./...
 go test ./...
-go test -race ./...                       # what CI runs
+go test -shuffle=on -race ./...           # what CI runs
 go test ./... -cover
 go test ./prompts -run TestBuilder_Build  # single test
 go test ./frontmatter -run TestSplit -v
@@ -28,8 +28,9 @@ golangci-lint run                         # config in .golangci.yml; CI uses the
 ```
 
 CI (`.github/workflows/ci.yml`) is a thin caller of the shared `shouni/workflows/.github/workflows/go-ci.yml@v1`.
-This repo passes no inputs, so it gets the defaults: build/vet/gofmt/race-test, golangci-lint and govulncheck
-on pushes and PRs to `main` and `develop`, with no coverage upload and no fuzz job. The golangci-lint version
+This repo passes no inputs, so it gets the defaults: build, vet, `gofmt -l`, `go test -shuffle=on -race`,
+golangci-lint and govulncheck on pushes and PRs to `main` and `develop`, with no coverage and no fuzz job
+(`fuzz-targets` is empty). The golangci-lint version
 and the job timeouts live in that shared workflow, not here. Current work happens on `develop`.
 
 ## Architecture
@@ -50,7 +51,7 @@ input bytes ──> Converter.Convert() ──> HTML fragment ──> Renderer.R
 - **Renderer** (`htmldoc/renderer`) wraps a fragment in `template.html` and inlines `default.css`,
   both `go:embed`-ed in `htmldoc/renderer/data.go`. `WithTemplate` / `WithTemplateText` / `WithCSS`
   override either one; `WithExtraCSS` appends to whichever stylesheet is in effect (later wins, so
-  callers can add component styles without copying the 270-line default).
+  callers can add component styles without copying the default stylesheet).
 - **`htmldoc.Document`** (`htmldoc/document.go`) is the only `ports.Runner` implementation and the
   package's entry point. `htmldoc.New` builds the Markdown converter and the embedded-asset renderer
   *only when neither is injected*, so `WithConverter` / `WithRenderer` let a JSON pipeline go through
@@ -65,13 +66,13 @@ input bytes ──> Converter.Convert() ──> HTML fragment ──> Renderer.R
 
 **`ports.TitledConverter` exists so auto-titling does not parse the input twice.** `Convert` and
 `ExtractTitle` each parse the whole input, so `Run(w, "", input)` — the documented way to let the
-title be extracted — used to do the work twice. The optional interface adds
+title be extracted — would otherwise do the work twice. The optional interface adds
 `ConvertWithTitle(input) (fragment, title, error)`; `Document.convert` type-asserts for it and
 falls back to `Convert` + `resolveTitle` when a converter only implements `Converter`. Both bundled
 converters implement it, and both assert `var _ ports.TitledConverter` — without the assertion a
 signature drift would silently drop `Document` back onto the two-parse path. When a title *is*
 given, neither extraction path runs at all. Measured on a ~300-paragraph document (`Document.Run`
-with an empty title, before → after): 1.05ms → 0.59ms, 13,689 → 8,360 allocs, 1.99MB → 1.11MB.
+with an empty title, two parses → one): 1.05ms → 0.59ms, 13,689 → 8,360 allocs, 1.99MB → 1.11MB.
 `markdown.Converter` can do this because `goldmark.Markdown.Convert` is just
 `Parser().Parse()` + `Renderer().Render()`, so `convert` calls the two halves itself and keeps the
 AST for `firstHeadingText`. `htmldoc/titled_test.go` pins that both paths render identical output.
@@ -109,20 +110,18 @@ or the YAML lands at the top of the instruction sent to the model.
 `Split` owns exactly that cut and nothing else:
 
 - The closing delimiter is a line that is *only* `---`. `----`, `--- yaml`, and ` ---` are not
-  delimiters. An earlier hand-rolled copy in `ap-story` matched on `"\n---"` and mis-split on `----`.
+  delimiters; matching on `"\n---"` instead mis-splits on `----`.
 - Only the delimiter line and the newline ending it are removed, so a blank line right after the
-  delimiter stays in the body. (One of the hand-rolled copies ate that blank line; the standardized
-  behavior keeps it.)
+  delimiter stays in the body.
 - Both return values are normalized (BOM stripped, CRLF → LF) whether or not front matter was
-  found. All three hand-rolled copies normalized only the front-matter-present path, so a CRLF file
-  without front matter came back unnormalized. A BOM or CRLF is invisible in an editor and silently
-  disables front matter detection — that is the failure this normalization exists to prevent.
+  found; normalizing only the front-matter-present path would return a CRLF file without front
+  matter unnormalized. A BOM or CRLF is invisible in an editor and silently disables front matter
+  detection — that is the failure this normalization exists to prevent.
 
 **The package does not parse the metadata, and takes no dependency to do so.** `Decode` /
 `DecodeAs` / `DecodeMap` accept an `UnmarshalFunc func(data []byte, v any) error`, which `yaml.Unmarshal` and
 `json.Unmarshal` both satisfy as-is. This is deliberate: consumers pick and migrate their own YAML
-library (`gopkg.in/yaml.v3` has been frozen at v3.0.1 since 2022 and its upstream repo was archived
-in April 2025; the maintained successor is `go.yaml.in/yaml/v3`). If this module hard-depended on
+library (for example from the archived `gopkg.in/yaml.v3` to its successor `go.yaml.in/yaml/v3`). If this module hard-depended on
 one, every swap would need a release here plus a bump in each consumer, and mid-migration a single
 binary would link two YAML parsers deciding the same front matter. A `Parser` type holding the
 function is not an option either — Go methods cannot have type parameters, so `DecodeMap[T]` has to
@@ -148,12 +147,12 @@ out, _     := builder.Build("summarize", data)
 ```
 
 - `resource.Load(fsys, rootDir, opts...)` derives the *mode name* from the filename by stripping the extension, and returns an error on mode-name collision. It is non-recursive by default; `WithRecursive` walks subdirectories and makes the mode name the `/`-joined path relative to `rootDir` (`prompts/en/rock.md` → `en/rock`). `WithExtensions` filters by extension. `WithPrefix` limits loading to files with that prefix and strips it from the mode name — it is an option rather than a positional parameter because every real call site passed `""`.
-- **`LoadFS` is the entry point; prefer it over hand-wiring.** It used to be dead API — all six consumers called `resource.Load` + `NewBuilder` separately, because each needs a per-entry transform between the two (front matter, or a metadata comment). `WithFrontMatter` closes that gap: `LoadFS` splits each entry with `frontmatter.SplitMap`, registers only the body, and keeps the raw front matter behind `Builder.FrontMatter(name)` / `FrontMatters()`. The manual `resource.Load` + `frontmatter.SplitMap` + `NewBuilder` path stays available for callers that need the intermediate maps.
-- **Load-only options are rejected by `NewBuilder`.** `WithPrefix` / `WithRecursive` / `WithExtensions` / `WithFrontMatter` only mean something while reading files, and used to be silently ignored here. They now record their name in `config.loadOnly`, and `NewBuilder` fails with `ErrLoadOnlyOption` listing them. `LoadFS` consumes them itself and calls the unexported `newBuilder`, bypassing the check.
+- **`LoadFS` is the entry point; prefer it over hand-wiring.** Callers usually need a per-entry transform between loading and building (front matter), and `WithFrontMatter` does it inside `LoadFS`: `LoadFS` splits each entry with `frontmatter.SplitMap`, registers only the body, and keeps the raw front matter behind `Builder.FrontMatter(name)` / `FrontMatters()`. The manual `resource.Load` + `frontmatter.SplitMap` + `NewBuilder` path stays available for callers that need the intermediate maps.
+- **Load-only options are rejected by `NewBuilder`.** `WithPrefix` / `WithRecursive` / `WithExtensions` / `WithFrontMatter` only mean something while reading files, and ignoring them silently would hide that the intended filtering is not in effect. They record their name in `config.loadOnly`, and `NewBuilder` fails with `ErrLoadOnlyOption` listing them. `LoadFS` consumes them itself and calls the unexported `newBuilder`, bypassing the check.
 - **A partial keeps its trailing newline unless `WithTrimPartials` is set.** Files end with a newline, so a partial referenced *mid-body* inserts a blank line at that point — which in Markdown is a paragraph break. Referenced at the end of a body it makes no visible difference, so the mismatch surfaces only wherever a consumer happens to place one mid-body — which is usually a small minority of the references, and easy to miss without a golden of the rendered output. Trimming is opt-in rather than the default because the default would change what every existing caller renders. The trim runs after the empty-content check, so a newline-only partial still registers as a partial that outputs nothing.
 - **All templates share one namespace.** Every entry is registered as an associated template on a single root, so a mode body can pull in another entry with `{{template "_name" .}}` — including a data argument, since expansion is native `text/template`, not string substitution.
-- Because the namespace is shared, two entries that `{{define}}` the same name would silently overwrite each other (last writer wins). `parseEntry` parses each entry **in isolation** to learn exactly which names it defines and rejects cross-entry duplicates with `ErrDuplicateDefinition`; isolation matters because scanning the shared root cannot distinguish "this entry defined it" from "an earlier entry defined it". `attach` then moves those parse trees into the root with `AddParseTree`, so **each entry is parsed once**. Re-parsing into the root was not just wasted work — it made the error branch there unreachable, since the isolated parse hits the same syntax error first. A `{{template "x"}}` *reference* produces a tree-less entry, which both functions skip: it never trips the duplicate check and never clobbers a real definition in the root.
-- Entries whose name's last path element starts with `DefaultPartialPrefix` (`_`) are **partials**: registered for reference but excluded from `Modes()` and rejected by `Build`. A map containing only partials is an error. `WithPartialPrefix` changes the prefix; passing `""` disables partial detection entirely so every entry becomes a mode. The predicate is exported as `IsPartial(name, prefix)` so callers filtering a raw map do not re-implement it — a consumer's own copy tested the whole key instead of `path.Base`, which would have diverged the moment it used `WithRecursive`.
+- Because the namespace is shared, two entries that `{{define}}` the same name would silently overwrite each other (last writer wins). `parseEntry` parses each entry **in isolation** to learn exactly which names it defines and rejects cross-entry duplicates with `ErrDuplicateDefinition`; isolation matters because scanning the shared root cannot distinguish "this entry defined it" from "an earlier entry defined it". `attach` then moves those parse trees into the root with `AddParseTree`, so **each entry is parsed once** (re-parsing into the root would also leave an unreachable error branch, since the isolated parse hits any syntax error first). A `{{template "x"}}` *reference* produces a tree-less entry, which both functions skip: it never trips the duplicate check and never clobbers a real definition in the root.
+- Entries whose name's last path element starts with `DefaultPartialPrefix` (`_`) are **partials**: registered for reference but excluded from `Modes()` and rejected by `Build`. A map containing only partials is an error. `WithPartialPrefix` changes the prefix; passing `""` disables partial detection entirely so every entry becomes a mode. The predicate is exported as `IsPartial(name, prefix)` so callers filtering a raw map do not re-implement it — a copy that tests the whole key instead of `path.Base` diverges as soon as `WithRecursive` produces path-shaped names.
 - `WithDefaultMode` makes `Build` fall back to a named mode for any unregistered mode, including `""`. The default mode must itself be a registered non-partial mode or `NewBuilder` fails — this catches typos at construction. `Has` deliberately ignores the fallback and reports actual registration.
 - **`Fields(mode)` (`prompts/fields.go`) is the static counterpart to `missingkey=error`**: it
   expands the mode with the same `expandTemplate` walk `Expand` uses (so partials are followed, and
@@ -167,40 +166,32 @@ out, _     := builder.Build("summarize", data)
   copies rather than `append`s because the identifier slice belongs to the parse tree.
 - `Expand` (`prompts/expand.go`) is the counterpart to `Build`: it returns the mode's **source** with partials inlined but `{{.Field}}` actions left untouched, so callers can show or inspect a prompt without having data. It walks the `text/template/parse` tree and splices referenced templates into `TemplateNode` positions, descending into `if`/`range`/`with` bodies. It never mutates the stored trees — branch nodes are value-copied and a fresh `ListNode` is built — because `Build` keeps using them. A reference that changes the data context (`{{template "x" .Foo}}`) is rejected with `ErrNotExpandable` rather than silently rebinding `.`; cycles give `ErrCyclicTemplate`.
 - `newBuilder` sets `Option("missingkey=error")` on the root (the option lives in the shared `common` struct, so it applies to every associated template). A template referencing a field absent from the data fails at `Build` time rather than emitting `<no value>`. `WithFuncs` registers custom template functions before parsing; they are available to modes and partials alike.
-- **`Builder` is immutable after construction and safe for concurrent use.** All six consumers call `Build`, and every one of them serves HTTP. `prompts/concurrent_test.go` pins that guarantee — it is why `Modes` clones and `FrontMatters` returns a copy — and only means anything under `-race`.
-- **`Builder` is immutable after construction** — this now also covers `Fields`, which builds fresh
-  parse trees the way `Expand` does rather than touching the stored ones; `prompts/concurrent_test.go`
-  exercises both.
-
-  A streaming `BuildTo(w, mode, data)` was written and then removed before release: none of the six
-  consumers wants one (each takes `Build`'s string straight to an AI client), and this package has
-  already carried dead API once — see `LoadFS` above. Add it when a call site actually needs it.
-- Sentinel errors: `prompts.ErrUnknownMode`, `prompts.ErrEmptyTemplates`, `prompts.ErrDuplicateDefinition`, `prompts.ErrLoadOnlyOption`, `prompts.ErrCyclicTemplate`, `prompts.ErrNotExpandable`, `frontmatter.ErrNoUnmarshalFunc`, `resource.ErrNotDirectory`. The first two keep their pre-sentinel message text because consumer tests match on it.
+- **`Builder` is immutable after construction and safe for concurrent use**, because consumers call `Build` from HTTP handlers. That is why `Modes` clones, `FrontMatters` returns a copy, and `Expand` / `Fields` build fresh parse trees rather than touching the stored ones. `prompts/concurrent_test.go` pins the guarantee, and only means anything under `-race`.
+- There is deliberately no streaming `BuildTo(w, mode, data)`: callers take `Build`'s string straight to an AI client. Add it when a call site actually needs it, not before.
+- Sentinel errors: `prompts.ErrUnknownMode`, `prompts.ErrEmptyTemplates`, `prompts.ErrDuplicateDefinition`, `prompts.ErrLoadOnlyOption`, `prompts.ErrCyclicTemplate`, `prompts.ErrNotExpandable`, `frontmatter.ErrNoUnmarshalFunc`, `resource.ErrNotDirectory`.
 
 ## Conventions
 
-- **Language**: comments, doc comments, error / log / panic messages, test assertion messages and subtest names (`t.Run` names and table `name` fields) are English (moved from Japanese on 2026-11-10; do not mix Japanese back in). Japanese stays only where it is data: prompt templates and example prompts, Japanese fixtures (AI responses, Markdown/JSON inputs) and the expected HTML they produce.
+- **Language**: comments, doc comments, error / log / panic messages, test assertion messages and subtest names (`t.Run` names and table `name` fields) are English; do not mix Japanese back in. Japanese stays only where it is data: prompt templates and example prompts, Japanese fixtures (AI responses, Markdown/JSON inputs) and the expected HTML they produce.
 - **`README.md` is English, and `README.ja.md` is its Japanese version.** Update the two together.
-- **Error text**: sentinel errors carry a package prefix (`review: diff is empty`) so a deeply wrapped error still names its origin; the context added by `fmt.Errorf` wrapping follows Go style (lowercase, no trailing punctuation).
-- Options use the functional-option pattern: an `options.go` per package exporting `WithXxx()` returning `Option func(*config)`, applied into an unexported `config` struct that the constructor consumes. Constructors take `opts ...Option` so adding options stays backward compatible.
+- **Error text**: sentinel errors carry a package prefix (`prompts: unknown mode`) so a deeply wrapped error still names its origin; the context added by `fmt.Errorf` wrapping follows Go style (lowercase, no trailing punctuation).
+- Options use the functional-option pattern: an `options.go` per package exporting `WithXxx()` returning `Option func(*config)`, applied into an unexported `config` struct that the constructor consumes (`jsondoc`'s `Option` sets the `Converter` directly; `frontmatter` has none). Constructors take `opts ...Option` so adding options stays backward compatible.
 - Tests are table-driven with `github.com/stretchr/testify` (`assert` / `require`) and named `TestType_Method`.
 - Errors are wrapped with `%w` at every layer boundary.
-- Direct dependencies are deliberately minimal: `goldmark` (for `htmldoc/markdown`) and `testify`
-  (tests only). `prompts`, `resource`, and `frontmatter` use the standard library alone. Before
+- Direct dependencies are deliberately minimal (listed in the README). Before
   adding a `require`, check whether the consumer can inject the thing instead — `frontmatter`'s
   `UnmarshalFunc` is the pattern to follow.
 
 ## API stability
 
-The module is tagged `v1.x` and is consumed by the sibling repositories checked out under
-`~/GolandProjects`, all pinned to a released tag with no `replace` directives. **Every one of them
-imports `prompts` and/or `resource` only** — nothing consumes `htmldoc/...`. Renaming or changing the signature of anything
-exported from `prompts` or `resource` breaks all of them at once; prefer additive changes there
-(variadic options on existing constructors, type aliases when a name has to change).
+The module is tagged `v1.x` and is consumed by other modules pinned to released tags, with no
+`replace` directives. **They import `prompts`, `resource` and `frontmatter`; nothing imports
+`htmldoc/...`.** Renaming or changing the signature of anything exported from those three breaks
+every consumer at once; prefer additive changes there (variadic options on existing constructors,
+type aliases when a name has to change).
 
-`htmldoc/...` was reshaped in place precisely because it had no consumers (it was `md/...`, with
-`md/converter`, `md/jsonconverter`, `md/runner` and `md/builder` as separate packages). Before
-assuming that freedom still holds, re-check for importers.
+`htmldoc/...` could be reshaped in place because it had no importers. Before assuming that freedom
+still holds, re-check for importers.
 
 To verify compatibility against the real consumers without touching their files, build them through
 a temporary workspace:
@@ -210,14 +201,14 @@ cat > /tmp/gpk.work <<'EOF'
 go 1.27
 use (
 	<src>/go-prompt-kit
-	<src>/adk-review
-	<src>/ap-story
+	<src>/<consumer>
 	<src>/<other consumers>
 )
 EOF
-cd <src>/ap-story && GOWORK=/tmp/gpk.work go test ./...
+cd <src>/<consumer> && GOWORK=/tmp/gpk.work go test ./...
 ```
 
-`<src>` is the directory holding the clones (go.work needs absolute paths). The `use` block should list every consumer; drop the ones you do not need. The `go` directive has to be
-at least as new as every module listed, or the workspace is rejected before anything builds
-(all seven are on `go 1.27`). `-mod` cannot be set in workspace mode — leave `GOFLAGS` alone.
+`<src>` is the directory holding the clones (go.work needs absolute paths). List every consumer in
+the `use` block; drop the ones you do not need. The `go` directive has to be at least as new as
+every module listed, or the workspace is rejected before anything builds. `-mod` cannot be set in
+workspace mode — leave `GOFLAGS` alone.
